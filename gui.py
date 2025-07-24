@@ -3,6 +3,7 @@ from tkinter import filedialog, messagebox
 from spleeter.separator import Separator
 import os
 import soundfile as sf
+import threading
 
 class SpleeterGUI:
     def __init__(self, root):
@@ -49,10 +50,12 @@ class SpleeterGUI:
         if not self.audio_path:
             messagebox.showerror("Error", "Please select an audio file.")
             return
+        threading.Thread(target=self.run_separation, daemon=True).start()
+
+    def run_separation(self):
         stem_mode = self.stem_var.get()
-        self.separator = Separator(stem_mode)
+        self.separator = Separator(f"spleeter:{stem_mode}")
         self.stems = self.separator.separate_to_file(self.audio_path, "output", audio_adapter=None, offset=0.0, duration=600.0, filename_format="{filename}/{instrument}.{codec}", codec="wav")
-        # Spleeter writes files to output folder, so we need to load them
         base = os.path.splitext(os.path.basename(self.audio_path))[0]
         output_dir = os.path.join("output", base)
         self.stem_names = []
@@ -66,7 +69,7 @@ class SpleeterGUI:
         self.clear_stem_widgets()
         for name in self.stem_names:
             self.add_stem_controls(name, os.path.join(output_dir, f"{name}.wav"))
-        messagebox.showinfo("Done", "Separation complete!")
+        self.root.after(0, lambda: messagebox.showinfo("Done", "Separation complete!"))
 
     def add_stem_controls(self, stem_name, stem_path):
         frame = tk.Frame(self.stem_frame)
