@@ -4,6 +4,9 @@ from spleeter.separator import Separator
 import os
 import soundfile as sf
 import threading
+from pydub import AudioSegment
+import simpleaudio as sa
+import numpy as np
 
 class SpleeterGUI:
     def __init__(self, root):
@@ -15,6 +18,7 @@ class SpleeterGUI:
         self.separator = None
         self.stem_names = []
         self.stem_widgets = {}
+        self.mute_states = {}
 
         # File selection
         self.file_btn = tk.Button(root, text="Select Audio File", command=self.select_file)
@@ -69,7 +73,78 @@ class SpleeterGUI:
         self.clear_stem_widgets()
         for name in self.stem_names:
             self.add_stem_controls(name, os.path.join(output_dir, f"{name}.wav"))
+        self.root.after(0, self.setup_playback_controls)
         self.root.after(0, lambda: messagebox.showinfo("Done", "Separation complete!"))
+
+    def setup_playback_controls(self):
+        self.playback_frame = tk.Frame(self.root)
+        self.playback_frame.pack(pady=10)
+        self.play_btn = tk.Button(self.playback_frame, text="Play", command=self.toggle_playback)
+        self.play_btn.pack(side="left", padx=5)
+        self.timeline = tk.Scale(self.playback_frame, from_=0, to=100, orient="horizontal", length=400, label="Timeline", command=self.scrub)
+        self.timeline.pack(side="left", padx=5)
+        self.is_playing = False
+        self.play_obj = None
+        self.current_position = 0
+        self.master_audio = None
+        self.duration_ms = 0
+
+    def toggle_playback(self):
+        if not self.master_audio:
+            self.mix_stems()
+        if self.is_playing:
+            self.stop_playback()
+        else:
+            self.start_playback()
+
+    def start_playback(self):
+        self.is_playing = True
+        self.play_btn.config(text="Pause")
+        segment = self.master_audio[self.current_position:]
+        self.play_obj = sa.play_buffer(segment.raw_data, num_channels=segment.channels, bytes_per_sample=segment.sample_width, sample_rate=segment.frame_rate)
+        self.root.after(100, self.update_timeline)
+
+    def stop_playback(self):
+        self.is_playing = False
+        self.play_btn.config(text="Play")
+        if self.play_obj:
+            self.play_obj.stop()
+
+    def update_timeline(self):
+        if self.is_playing and self.play_obj.is_playing():
+            self.current_position += 100
+            self.timeline.set(int(self.current_position / self.duration_ms * 100))
+            self.root.after(100, self.update_timeline)
+        else:
+            self.stop_playback()
+
+    def scrub(self, value):
+        self.current_position = int(float(value) / 100 * self.duration_ms)
+        if self.is_playing:
+            self.stop_playback()
+            self.root.after(100, self.start_playback)  # Add a short delay before starting playback again
+
+    def mix_stems(self):
+        # Load and mix stems according to mute/volume
+        segments = []
+        self.duration_ms = 0
+        for name in self.stem_names:
+            if self.mute_states.get(name, False):
+                continue
+            volume = self.stem_volumes[name]
+            seg = AudioSegment.from_wav(self.stem_widgets[name]["path"])
+            if volume > 0:
+                seg = seg.apply_gain(20 * np.log10(volume))
+            else:
+                seg = seg.apply_gain(-120)  # Effectively mute
+            segments.append(seg)
+            self.duration_ms = max(self.duration_ms, len(seg))
+        if segments:
+            self.master_audio = segments[0]
+            for seg in segments[1:]:
+                self.master_audio = self.master_audio.overlay(seg)
+        else:
+            self.master_audio = None
 
     def add_stem_controls(self, stem_name, stem_path):
         frame = tk.Frame(self.stem_frame)
@@ -79,22 +154,22 @@ class SpleeterGUI:
         slider = tk.Scale(frame, from_=0, to=2, resolution=0.01, orient="horizontal", label="Volume", command=lambda v, n=stem_name: self.set_volume(n, float(v)))
         slider.set(1.0)
         slider.pack(side="left", padx=5)
+        mute_var = tk.BooleanVar(value=False)
+        mute_btn = tk.Checkbutton(frame, text="Mute", variable=mute_var, command=lambda n=stem_name, v=mute_var: self.set_mute(n, v))
+        mute_btn.pack(side="left", padx=5)
         export_btn = tk.Button(frame, text="Export", command=lambda n=stem_name, p=stem_path: self.export_stem(n, p))
         export_btn.pack(side="left", padx=5)
-        self.stem_widgets[stem_name] = {"slider": slider, "export_btn": export_btn, "path": stem_path}
+        self.stem_widgets[stem_name] = {"slider": slider, "export_btn": export_btn, "path": stem_path, "mute_var": mute_var}
+        self.mute_states[stem_name] = False
+
+    def set_mute(self, stem_name, mute_var):
+        self.mute_states[stem_name] = mute_var.get()
+        self.mix_stems()
 
     def set_volume(self, stem_name, value):
         self.stem_volumes[stem_name] = value
+        self.mix_stems()
         # Optionally, preview mixed audio here
-
-    def export_stem(self, stem_name, stem_path):
-        # Load audio, apply volume, and export
-        data, rate = sf.read(stem_path)
-        data = data * self.stem_volumes[stem_name]
-        export_path = filedialog.asksaveasfilename(defaultextension=".wav", initialfile=f"{stem_name}.wav")
-        if export_path:
-            sf.write(export_path, data, rate)
-            messagebox.showinfo("Exported", f"{stem_name} exported to {export_path}")
 
 if __name__ == "__main__":
     root = tk.Tk()
