@@ -1,12 +1,12 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox
-from spleeter.separator import Separator
 import os
 import soundfile as sf
 import threading
 from pydub import AudioSegment
 import simpleaudio as sa
 import numpy as np
+import subprocess
 
 class SpleeterGUI:
     def __init__(self, root):
@@ -58,10 +58,31 @@ class SpleeterGUI:
 
     def run_separation(self):
         stem_mode = self.stem_var.get()
-        self.separator = Separator(f"spleeter:{stem_mode}")
-        self.stems = self.separator.separate_to_file(self.audio_path, "output", audio_adapter=None, offset=0.0, duration=600.0, filename_format="{filename}/{instrument}.{codec}", codec="wav")
+        # Use Docker for Spleeter separation with GPU support
+        input_path = os.path.abspath(self.audio_path)
+        output_dir = os.path.abspath("output")
+        audio_dir = os.path.dirname(input_path)
+        # Use built-in models in the Docker image, specify preset with -p spleeter:<preset>
+        cmd = [
+            'docker', 'run', '--rm', '--gpus', 'all',
+            '-v', f'{audio_dir}:/audio',
+            '-v', f'{output_dir}:/output',
+            'deezer/spleeter:3.6-5stems',
+            'separate', '-i', f'/audio/{os.path.basename(input_path)}',
+            '-o', '/output',
+            '-p', f'spleeter:{stem_mode}'
+        ]
+        try:
+            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+            print(result.stdout)
+            print(result.stderr)
+        except subprocess.CalledProcessError as e:
+            error_msg = e.stderr or e.stdout or str(e)
+            print(error_msg)
+            self.root.after(0, lambda: messagebox.showerror("Docker Error", error_msg))
+            return
         base = os.path.splitext(os.path.basename(self.audio_path))[0]
-        output_dir = os.path.join("output", base)
+        output_subdir = os.path.join("output", base)
         self.stem_names = []
         if stem_mode == "2stems":
             self.stem_names = ["vocals", "accompaniment"]
@@ -72,7 +93,7 @@ class SpleeterGUI:
         self.stem_volumes = {name: 1.0 for name in self.stem_names}
         self.clear_stem_widgets()
         for name in self.stem_names:
-            self.add_stem_controls(name, os.path.join(output_dir, f"{name}.wav"))
+            self.add_stem_controls(name, os.path.join(output_subdir, f"{name}.wav"))
         self.root.after(0, self.setup_playback_controls)
         self.root.after(0, lambda: messagebox.showinfo("Done", "Separation complete!"))
 
