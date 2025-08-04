@@ -1,17 +1,20 @@
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import os
-import soundfile as sf
 import threading
 from pydub import AudioSegment
 import simpleaudio as sa
 import numpy as np
-import subprocess
+import torch
+from demucs.pretrained import get_model
+from demucs.apply import apply_model
+import torchaudio
+import soundfile as sf
 
 class SpleeterGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("Spleeter Track Separator")
+        self.root.title("Demucs Track Separator")
         self.audio_path = None
         self.stems = {}
         self.stem_volumes = {}
@@ -26,11 +29,6 @@ class SpleeterGUI:
         self.file_label = tk.Label(root, text="No file selected")
         self.file_label.pack(pady=5)
 
-        # Stem selection
-        self.stem_var = tk.StringVar(value="2stems")
-        self.stem_menu = tk.OptionMenu(root, self.stem_var, "2stems", "4stems", "5stems")
-        self.stem_menu.pack(pady=5)
-
         # Separate button
         self.sep_btn = tk.Button(root, text="Separate Tracks", command=self.separate)
         self.sep_btn.pack(pady=10)
@@ -38,6 +36,8 @@ class SpleeterGUI:
         # Frame for stem controls
         self.stem_frame = tk.Frame(root)
         self.stem_frame.pack(pady=10)
+        # Loading label (hidden by default)
+        self.loading_label = tk.Label(root, text="Separating... Please wait", font=("Arial", 12, "italic"), fg="blue")
 
     def select_file(self):
         path = filedialog.askopenfilename(filetypes=[("Audio Files", "*.mp3 *.wav *.flac")])
@@ -57,45 +57,38 @@ class SpleeterGUI:
         threading.Thread(target=self.run_separation, daemon=True).start()
 
     def run_separation(self):
-        stem_mode = self.stem_var.get()
-        # Use Docker for Spleeter separation with GPU support
-        input_path = os.path.abspath(self.audio_path)
-        output_dir = os.path.abspath("output")
-        audio_dir = os.path.dirname(input_path)
-        # Use built-in models in the Docker image, specify preset with -p spleeter:<preset>
-        cmd = [
-            'docker', 'run', '--rm', '--gpus', 'all',
-            '-v', f'{audio_dir}:/audio',
-            '-v', f'{output_dir}:/output',
-            'deezer/spleeter:3.6-5stems',
-            'separate', '-i', f'/audio/{os.path.basename(input_path)}',
-            '-o', '/output',
-            '-p', f'spleeter:{stem_mode}'
-        ]
+        self.root.after(0, lambda: self.loading_label.pack(pady=10))
         try:
-            result = subprocess.run(cmd, check=True, capture_output=True, text=True)
-            print(result.stdout)
-            print(result.stderr)
-        except subprocess.CalledProcessError as e:
-            error_msg = e.stderr or e.stdout or str(e)
-            print(error_msg)
-            self.root.after(0, lambda: messagebox.showerror("Docker Error", error_msg))
-            return
-        base = os.path.splitext(os.path.basename(self.audio_path))[0]
-        output_subdir = os.path.join("output", base)
-        self.stem_names = []
-        if stem_mode == "2stems":
-            self.stem_names = ["vocals", "accompaniment"]
-        elif stem_mode == "4stems":
-            self.stem_names = ["vocals", "drums", "bass", "other"]
-        elif stem_mode == "5stems":
-            self.stem_names = ["vocals", "drums", "bass", "piano", "other"]
-        self.stem_volumes = {name: 1.0 for name in self.stem_names}
-        self.clear_stem_widgets()
-        for name in self.stem_names:
-            self.add_stem_controls(name, os.path.join(output_subdir, f"{name}.wav"))
-        self.root.after(0, self.setup_playback_controls)
-        self.root.after(0, lambda: messagebox.showinfo("Done", "Separation complete!"))
+            input_path = os.path.abspath(self.audio_path)
+            output_dir = os.path.abspath("output")
+            os.makedirs(output_dir, exist_ok=True)
+            device = 'cuda' if torch.cuda.is_available() else 'cpu'
+            model = get_model('htdemucs')
+            model.to(device)
+            wav, sr = torchaudio.load(input_path)
+            # Ensure stereo input for Demucs
+            if wav.shape[0] == 1:
+                wav = wav.repeat(2, 1)
+            with torch.no_grad():
+                sources = apply_model(model, wav[None], device=device, split=True)
+            # Get stem names from model
+            self.stem_names = model.sources
+            stems = {name: sources[0, i].cpu().numpy() for i, name in enumerate(self.stem_names)}
+            self.stem_volumes = {name: 1.0 for name in self.stem_names}
+            self.clear_stem_widgets()
+            base = os.path.splitext(os.path.basename(self.audio_path))[0]
+            output_subdir = os.path.join(output_dir, base)
+            os.makedirs(output_subdir, exist_ok=True)
+            for name in self.stem_names:
+                path = os.path.join(output_subdir, f"{name}.wav")
+                sf.write(path, stems[name].T, sr)
+                self.add_stem_controls(name, path)
+            self.root.after(0, self.setup_playback_controls)
+            self.root.after(0, lambda: messagebox.showinfo("Done", "Separation complete!"))
+        except Exception as e:
+            self.root.after(0, lambda: messagebox.showerror("Error", str(e)))
+        finally:
+            self.root.after(0, self.loading_label.pack_forget)
 
     def setup_playback_controls(self):
         self.playback_frame = tk.Frame(self.root)
@@ -119,22 +112,53 @@ class SpleeterGUI:
             self.start_playback()
 
     def start_playback(self):
+        # Always stop any existing playback and wait for device release
+        if self.play_obj:
+            try:
+                self.play_obj.stop()
+                self.play_obj.wait_done(timeout=500)
+            except Exception:
+                pass
+            self.play_obj = None
         self.is_playing = True
         self.play_btn.config(text="Pause")
         segment = self.master_audio[self.current_position:]
-        self.play_obj = sa.play_buffer(segment.raw_data, num_channels=segment.channels, bytes_per_sample=segment.sample_width, sample_rate=segment.frame_rate)
+        try:
+            self.play_obj = sa.play_buffer(segment.raw_data, num_channels=segment.channels, bytes_per_sample=segment.sample_width, sample_rate=segment.frame_rate)
+            self.playback_segment_length = len(segment)
+        except Exception as e:
+            self.is_playing = False
+            self.play_btn.config(text="Play")
+            messagebox.showerror("Playback Error", f"Could not play audio: {e}")
+            return
         self.root.after(100, self.update_timeline)
 
     def stop_playback(self):
         self.is_playing = False
         self.play_btn.config(text="Play")
         if self.play_obj:
-            self.play_obj.stop()
+            try:
+                self.play_obj.stop()
+                self.play_obj.wait_done(timeout=500)
+            except Exception:
+                pass
+            self.play_obj = None
 
     def update_timeline(self):
-        if self.is_playing and self.play_obj.is_playing():
-            self.current_position += 100
-            self.timeline.set(int(self.current_position / self.duration_ms * 100))
+        if self.duration_ms == 0:
+            self.stop_playback()
+            return
+        if not self.is_playing:
+            self.stop_playback()
+            return
+        self.current_position += 100
+        if self.current_position >= self.duration_ms:
+            self.current_position = self.duration_ms
+            self.timeline.set(100)
+            self.stop_playback()
+            return
+        self.timeline.set(int(self.current_position / self.duration_ms * 100))
+        if self.play_obj and self.play_obj.is_playing():
             self.root.after(100, self.update_timeline)
         else:
             self.stop_playback()
@@ -152,6 +176,8 @@ class SpleeterGUI:
         for name in self.stem_names:
             if self.mute_states.get(name, False):
                 continue
+            if name not in self.stem_widgets:
+                continue  # Skip if widget not ready
             volume = self.stem_volumes[name]
             seg = AudioSegment.from_wav(self.stem_widgets[name]["path"])
             if volume > 0:
@@ -182,6 +208,22 @@ class SpleeterGUI:
         export_btn.pack(side="left", padx=5)
         self.stem_widgets[stem_name] = {"slider": slider, "export_btn": export_btn, "path": stem_path, "mute_var": mute_var}
         self.mute_states[stem_name] = False
+
+    def export_stem(self, stem_name, stem_path):
+        # Prompt user to select export location
+        export_path = filedialog.asksaveasfilename(
+            defaultextension='.wav',
+            filetypes=[('WAV files', '*.wav')],
+            initialfile=f'{stem_name}.wav',
+            title=f'Export {stem_name.capitalize()} Stem'
+        )
+        if export_path:
+            try:
+                with open(stem_path, 'rb') as src, open(export_path, 'wb') as dst:
+                    dst.write(src.read())
+                messagebox.showinfo('Export', f'{stem_name.capitalize()} exported successfully!')
+            except Exception as e:
+                messagebox.showerror('Export Error', str(e))
 
     def set_mute(self, stem_name, mute_var):
         self.mute_states[stem_name] = mute_var.get()
