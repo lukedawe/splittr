@@ -3,7 +3,7 @@ from tkinter import filedialog, messagebox
 import os
 import threading
 from pydub import AudioSegment
-import simpleaudio as sa
+import sounddevice as sd
 import numpy as np
 import torch
 from demucs.pretrained import get_model
@@ -13,6 +13,7 @@ import soundfile as sf
 
 class SpleeterGUI:
     def __init__(self, root):
+        self.playback_ended = False
         self.root = root
         self.root.title("Demucs Track Separator")
         self.audio_path = None
@@ -98,10 +99,11 @@ class SpleeterGUI:
         self.timeline = tk.Scale(self.playback_frame, from_=0, to=100, orient="horizontal", length=400, label="Timeline", command=self.scrub)
         self.timeline.pack(side="left", padx=5)
         self.is_playing = False
-        self.play_obj = None
+        self.stream = None
         self.current_position = 0
         self.master_audio = None
         self.duration_ms = 0
+
 
     def toggle_playback(self):
         if not self.master_audio:
@@ -112,20 +114,49 @@ class SpleeterGUI:
             self.start_playback()
 
     def start_playback(self):
-        # Always stop any existing playback and wait for device release
-        if self.play_obj:
-            try:
-                self.play_obj.stop()
-                self.play_obj.wait_done(timeout=500)
-            except Exception:
-                pass
-            self.play_obj = None
+        self.playback_ended = False
+        # Stop any existing playback
+        self.stop_playback()
+        if not self.master_audio:
+            return
         self.is_playing = True
         self.play_btn.config(text="Pause")
-        segment = self.master_audio[self.current_position:]
+        # Always use the full master_audio for playback
+        segment = self.master_audio
+        array = segment.get_array_of_samples()
+        samples = np.array(array).astype(np.float32)
+        if segment.channels == 2:
+            samples = samples.reshape((-1, 2))
+        else:
+            samples = samples.reshape((-1, 1))
+        samples /= (2 ** (8 * segment.sample_width - 1))
+        # Set frame index based on current_position (ms)
+        self._playback_frame_idx = int((self.current_position / 1000) * segment.frame_rate)
+        total_frames = samples.shape[0]
+        def callback(outdata, frames, time, status):
+            start = self._playback_frame_idx
+            end = start + frames
+            chunk = samples[start:end]
+            if len(chunk) < frames:
+                outdata[:len(chunk)] = chunk
+                outdata[len(chunk):] = 0
+                self._playback_frame_idx += len(chunk)
+                if not self.playback_ended:
+                    self.playback_ended = True
+                    self.root.after(0, self.stop_playback)
+            else:
+                outdata[:] = chunk
+                self._playback_frame_idx += frames
+            # Update timeline position
+            self.current_position = int((self._playback_frame_idx / segment.frame_rate) * 1000)
         try:
-            self.play_obj = sa.play_buffer(segment.raw_data, num_channels=segment.channels, bytes_per_sample=segment.sample_width, sample_rate=segment.frame_rate)
-            self.playback_segment_length = len(segment)
+            self.stream = sd.OutputStream(
+                samplerate=segment.frame_rate,
+                channels=segment.channels,
+                dtype='float32',
+                callback=callback
+            )
+            self.stream.start()
         except Exception as e:
             self.is_playing = False
             self.play_btn.config(text="Play")
@@ -134,22 +165,21 @@ class SpleeterGUI:
         self.root.after(100, self.update_timeline)
 
     def stop_playback(self):
+        self.playback_ended = True
         self.is_playing = False
         self.play_btn.config(text="Play")
-        if self.play_obj:
+        if self.stream:
             try:
-                self.play_obj.stop()
-                self.play_obj.wait_done(timeout=500)
+                self.stream.stop()
+                self.stream.close()
             except Exception:
                 pass
-            self.play_obj = None
+            self.stream = None
 
     def update_timeline(self):
-        if self.duration_ms == 0:
-            self.stop_playback()
-            return
-        if not self.is_playing:
-            self.stop_playback()
+        if self.duration_ms == 0 or not self.is_playing or self.playback_ended:
+            if not self.playback_ended:
+                self.stop_playback()
             return
         self.current_position += 100
         if self.current_position >= self.duration_ms:
@@ -158,7 +188,7 @@ class SpleeterGUI:
             self.stop_playback()
             return
         self.timeline.set(int(self.current_position / self.duration_ms * 100))
-        if self.play_obj and self.play_obj.is_playing():
+        if self.is_playing and self.stream is not None:
             self.root.after(100, self.update_timeline)
         else:
             self.stop_playback()
@@ -198,9 +228,13 @@ class SpleeterGUI:
         frame.pack(fill="x", pady=2)
         label = tk.Label(frame, text=stem_name.capitalize())
         label.pack(side="left")
-        slider = tk.Scale(frame, from_=0, to=2, resolution=0.01, orient="horizontal", label="Volume", command=lambda v, n=stem_name: self.set_volume(n, float(v)))
+        slider = tk.Scale(frame, from_=0, to=2, resolution=0.01, orient="horizontal", label="Volume")
         slider.set(1.0)
         slider.pack(side="left", padx=5)
+        # Only apply volume when user releases the slider
+        def on_slider_release(event, n=stem_name, s=slider):
+            self.set_volume(n, float(s.get()))
+        slider.bind('<ButtonRelease-1>', on_slider_release)
         mute_var = tk.BooleanVar(value=False)
         mute_btn = tk.Checkbutton(frame, text="Mute", variable=mute_var, command=lambda n=stem_name, v=mute_var: self.set_mute(n, v))
         mute_btn.pack(side="left", padx=5)
@@ -228,6 +262,9 @@ class SpleeterGUI:
     def set_mute(self, stem_name, mute_var):
         self.mute_states[stem_name] = mute_var.get()
         self.mix_stems()
+        if self.is_playing:
+            self.stop_playback()
+            self.root.after(100, self.start_playback)
 
     def set_volume(self, stem_name, value):
         self.stem_volumes[stem_name] = value
